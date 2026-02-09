@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Xcode user/local state
+xcuserdata/
+*.xcuserdatad/
+*.xcuserstate
+
+# Build artifacts
+build/
+DerivedData/
+
+# SwiftPM
+.build/
+
+# Editor settings
+.idea/
+.vscode/
+
