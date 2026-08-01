@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import ApplicationServices
 import ServiceManagement
 
 @MainActor
@@ -29,6 +30,7 @@ final class KanataController: ObservableObject {
 
     @Published var status: Status = .stopped
     @Published var lastMessage = ""
+    @Published private(set) var recentOutput = ""
 
     @Published var kanataBinaryPath: String
     @Published var kanataConfigPath: String
@@ -42,8 +44,17 @@ final class KanataController: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private var launchProcess: Process?
+    private var launchStdoutPipe: Pipe?
+    private var launchStderrPipe: Pipe?
     private var monitorTask: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
     private var desiredRunning = false
+    private var startInProgress = false
+    private var restartAttempt = 0
+
+    private static let readinessMessage = "keyboard grabbed, entering event processing loop"
+    private static let maximumOutputCharacters = 20_000
+    private static let ansiEscapePattern = "\u{001B}\\[[0-9;]*m"
 
     var menuBarAssetName: String {
         "MenuBarIcon"
@@ -73,9 +84,15 @@ final class KanataController: ObservableObject {
 
     deinit {
         monitorTask?.cancel()
+        restartTask?.cancel()
     }
 
     func saveSettings() {
+        persistSettings()
+        lastMessage = "Settings saved"
+    }
+
+    private func persistSettings() {
         defaults.set(kanataBinaryPath, forKey: Keys.kanataBinaryPath)
         defaults.set(kanataConfigPath, forKey: Keys.kanataConfigPath)
         defaults.set(kanataExtraArguments, forKey: Keys.kanataExtraArguments)
@@ -83,65 +100,119 @@ final class KanataController: ObservableObject {
         defaults.set(keychainAccount, forKey: Keys.keychainAccount)
         defaults.set(autoStartKanataOnAppLaunch, forKey: Keys.autoStartKanataOnAppLaunch)
         defaults.set(autoRestartKanata, forKey: Keys.autoRestartKanata)
-        lastMessage = "Settings saved"
     }
 
     func refreshRuntimeStatus() {
         if Self.isKanataProcessRunning() {
-            status = .running
-            if lastMessage.isEmpty {
+            // For a process launched by this app, output confirms that the HID
+            // backend is actually ready. pgrep alone also matches a stuck process.
+            if launchProcess == nil {
+                status = .running
+            }
+            if lastMessage.isEmpty && status == .running {
                 lastMessage = "Kanata is running"
             }
-        } else if status != .starting && status != .stopping {
+        } else if launchProcess == nil,
+                  status != .starting,
+                  status != .stopping,
+                  status != .error {
             status = .stopped
         }
     }
 
     func startKanata() async {
-        saveSettings()
+        persistSettings()
         desiredRunning = true
+        cancelScheduledRestart()
+        restartAttempt = 0
+        await performStart()
+    }
+
+    private func performStart() async {
+        guard !startInProgress else {
+            lastMessage = "Kanata is already starting"
+            return
+        }
 
         if Self.isKanataProcessRunning() {
             status = .running
             lastMessage = "Kanata is already running"
+            restartAttempt = 0
             return
         }
 
+        startInProgress = true
         status = .starting
+        lastMessage = "Starting Kanata…"
+        recentOutput = ""
+
+        defer {
+            startInProgress = false
+            if desiredRunning,
+               autoRestartKanata,
+               launchProcess == nil,
+               !Self.isKanataProcessRunning() {
+                let reason = status == .error && !lastMessage.isEmpty
+                    ? lastMessage
+                    : "Kanata did not stay running"
+                scheduleRestart(reason: reason)
+            }
+        }
 
         do {
+            guard requestAccessibilityPermissionIfNeeded() else {
+                status = .error
+                lastMessage = "KanataManager needs Accessibility permission. Enable KanataManager in System Settings → Privacy & Security → Accessibility, then quit and relaunch the app."
+                return
+            }
+
             let password = try await readPasswordFromKeychain()
+            guard desiredRunning else { return }
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             process.arguments = ["-S", "-k"] + launchArguments()
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+            installOutputHandler(on: stdoutPipe, source: "stdout")
+            installOutputHandler(on: stderrPipe, source: "stderr")
 
             let stdinPipe = Pipe()
             process.standardInput = stdinPipe
 
             process.terminationHandler = { [weak self] process in
                 Task { @MainActor [weak self] in
-                    self?.handleLaunchProcessTermination(status: process.terminationStatus)
+                    self?.handleLaunchProcessTermination(process: process, status: process.terminationStatus)
                 }
             }
 
             try process.run()
+            launchProcess = process
+            launchStdoutPipe = stdoutPipe
+            launchStderrPipe = stderrPipe
+
             if let data = "\(password)\n".data(using: .utf8) {
                 stdinPipe.fileHandleForWriting.write(data)
             }
             stdinPipe.fileHandleForWriting.closeFile()
 
-            launchProcess = process
+            // The DriverKit backend can take several seconds to become ready.
+            // Output handlers mark the launch successful as soon as Kanata grabs
+            // the keyboard; this timeout prevents a stuck process looking healthy.
+            for _ in 0..<30 {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                guard launchProcess === process else { return }
+                if status == .running || !process.isRunning {
+                    return
+                }
+            }
 
-            try await Task.sleep(nanoseconds: 600_000_000)
-            if Self.isKanataProcessRunning() {
-                status = .running
-                lastMessage = "Kanata started"
-            } else {
+            if process.isRunning {
                 status = .error
-                lastMessage = "Start command ran but Kanata was not detected"
+                lastMessage = "Kanata is running, but its keyboard backend did not become ready. See Runtime Output."
             }
         } catch {
             status = .error
@@ -150,10 +221,13 @@ final class KanataController: ObservableObject {
     }
 
     func stopKanata() async {
-        saveSettings()
+        persistSettings()
         desiredRunning = false
+        cancelScheduledRestart()
+        restartAttempt = 0
 
-        if !Self.isKanataProcessRunning() {
+        if !Self.isKanataProcessRunning(), launchProcess == nil {
+            cleanUpLaunchProcess()
             status = .stopped
             lastMessage = "Kanata already stopped"
             return
@@ -169,13 +243,13 @@ final class KanataController: ObservableObject {
                 stdin: "\(password)\n"
             )
 
+            launchProcess?.terminate()
             try await Task.sleep(nanoseconds: 400_000_000)
             if Self.isKanataProcessRunning() {
                 status = .error
                 lastMessage = summarizeFailure(prefix: "Stop command ran but Kanata is still running", details: result.stderr)
             } else {
-                launchProcess?.terminate()
-                launchProcess = nil
+                cleanUpLaunchProcess()
                 status = .stopped
                 lastMessage = "Kanata stopped"
             }
@@ -186,11 +260,15 @@ final class KanataController: ObservableObject {
     }
 
     func restartKanata() async {
-        desiredRunning = true
+        cancelScheduledRestart()
         await stopKanata()
         try? await Task.sleep(nanoseconds: 500_000_000)
-        desiredRunning = true
         await startKanata()
+    }
+
+    func prepareForQuit() {
+        desiredRunning = false
+        cancelScheduledRestart()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -212,10 +290,13 @@ final class KanataController: ObservableObject {
         launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
     }
 
-    private func handleLaunchProcessTermination(status exitCode: Int32) {
-        launchProcess = nil
+    private func handleLaunchProcessTermination(process: Process, status exitCode: Int32) {
+        // Ignore a delayed callback from an older launch. It must never clear or
+        // restart over a newer process that the controller now owns.
+        guard launchProcess === process else { return }
+        cleanUpLaunchProcess()
 
-        if status == .stopping {
+        if status == .stopping || !desiredRunning {
             return
         }
 
@@ -224,14 +305,14 @@ final class KanataController: ObservableObject {
             return
         }
 
-        status = .stopped
-        lastMessage = "Kanata exited (status: \(exitCode))"
+        status = .error
+        let detail = lastMeaningfulOutputLine()
+        lastMessage = detail.isEmpty
+            ? "Kanata exited (status: \(exitCode))"
+            : "Kanata exited (status: \(exitCode)): \(detail)"
 
         if desiredRunning && autoRestartKanata {
-            Task {
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                await startKanata()
-            }
+            scheduleRestart(reason: "Kanata exited")
         }
     }
 
@@ -244,18 +325,115 @@ final class KanataController: ObservableObject {
 
                 if self.desiredRunning,
                    self.autoRestartKanata,
-                   self.status == .stopped {
-                    await self.startKanata()
+                   self.launchProcess == nil,
+                   !self.startInProgress,
+                   !Self.isKanataProcessRunning() {
+                    self.scheduleRestart(reason: "Kanata is not running")
                 }
             }
         }
     }
 
+    private func scheduleRestart(reason: String) {
+        guard desiredRunning,
+              autoRestartKanata,
+              restartTask == nil,
+              !startInProgress,
+              launchProcess == nil,
+              !Self.isKanataProcessRunning() else { return }
+
+        let delaySeconds = min(30, 1 << min(restartAttempt, 5))
+        restartAttempt += 1
+        lastMessage = "\(reason). Retrying in \(delaySeconds)s (attempt \(restartAttempt))."
+
+        restartTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            } catch {
+                return
+            }
+
+            guard let self else { return }
+            self.restartTask = nil
+            guard self.desiredRunning, self.autoRestartKanata else { return }
+            await self.performStart()
+        }
+    }
+
+    private func cancelScheduledRestart() {
+        restartTask?.cancel()
+        restartTask = nil
+    }
+
+    private func installOutputHandler(on pipe: Pipe, source: String) {
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let text = String(decoding: data, as: UTF8.self)
+            Task { @MainActor [weak self] in
+                self?.recordOutput(text, source: source)
+            }
+        }
+    }
+
+    private func recordOutput(_ text: String, source: String) {
+        let cleanText = text.replacingOccurrences(
+            of: Self.ansiEscapePattern,
+            with: "",
+            options: .regularExpression
+        )
+        recentOutput.append(cleanText)
+        if recentOutput.count > Self.maximumOutputCharacters {
+            recentOutput = String(recentOutput.suffix(Self.maximumOutputCharacters))
+        }
+
+        if recentOutput.localizedCaseInsensitiveContains(Self.readinessMessage) {
+            status = .running
+            lastMessage = "Kanata started"
+            restartAttempt = 0
+        } else if source == "stderr",
+                  status == .starting,
+                  let line = meaningfulLines(in: cleanText).last {
+            lastMessage = line
+        }
+    }
+
+    private func requestAccessibilityPermissionIfNeeded() -> Bool {
+        if AXIsProcessTrusted() {
+            return true
+        }
+
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [promptKey: true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    private func cleanUpLaunchProcess() {
+        launchStdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        launchStderrPipe?.fileHandleForReading.readabilityHandler = nil
+        launchStdoutPipe = nil
+        launchStderrPipe = nil
+        launchProcess = nil
+    }
+
+    private func meaningfulLines(in text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "Password:" }
+    }
+
+    private func lastMeaningfulOutputLine() -> String {
+        meaningfulLines(in: recentOutput).last ?? ""
+    }
+
     private func launchArguments() -> [String] {
         var args = [kanataBinaryPath, "-c", kanataConfigPath]
-        let extras = kanataExtraArguments
+        var extras = kanataExtraArguments
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
+        if !extras.contains("--no-wait") {
+            extras.append("--no-wait")
+        }
         args.append(contentsOf: extras)
         return args
     }

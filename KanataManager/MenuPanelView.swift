@@ -30,6 +30,7 @@ struct MenuPanelView: View {
         }
 
         Button("Quit KanataManager") {
+            controller.prepareForQuit()
             NSApp.terminate(nil)
         }
     }

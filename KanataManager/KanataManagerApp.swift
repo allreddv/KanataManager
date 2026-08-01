@@ -19,7 +19,7 @@ struct KanataManagerApp: App {
         Window("Kanata Manager", id: "control-panel") {
             ContentView(controller: controller)
         }
-        .defaultSize(width: 620, height: 500)
+        .defaultSize(width: 620, height: 640)
     }
 }
 

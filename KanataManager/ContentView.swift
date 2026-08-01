@@ -17,6 +17,19 @@ struct ContentView: View {
                 Text(controller.lastMessage)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            if !controller.recentOutput.isEmpty {
+                GroupBox("Runtime Output") {
+                    ScrollView {
+                        Text(controller.recentOutput)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 80, maxHeight: 140)
+                }
             }
 
             GroupBox("Kanata Command") {
